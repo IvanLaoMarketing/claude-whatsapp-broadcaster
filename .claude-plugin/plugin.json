@@ -1,7 +1,7 @@
 {
   "name": "ivanlao-whatsapp-broadcaster",
-  "version": "1.4.0",
-  "description": "Suite Ivan Lao Marketing Automation per gestire account WhatsApp Business (WABA) e inviare campagne massive di template WhatsApp da un file Excel tramite WhatsApp Business Cloud API. v1.4.0: onboarding ambiente Claude Cowork (check sandbox + allowlist proxy) e fallback Make/n8n/Apps Script/locale/Postman.",
+  "version": "1.5.0",
+  "description": "Suite Ivan Lao Marketing Automation per gestire account WhatsApp Business (WABA) e inviare campagne massive di template WhatsApp da un file Excel tramite WhatsApp Business Platform. v1.5.0: doppio canale di invio Cloud API + Marketing Messages (MM Lite) con scelta automatica per categoria e fallback, controlli di conformita' su testi e composizione template (policy Meta), gate di conferma esplicito, fix bottoni URL dinamici (131008).",
   "author": {
     "name": "Ivan Lao",
     "email": "info@laoivan.com",

@@ -241,9 +241,16 @@ Capisci cosa serve all'utente e instrada:
 |-----------|---------|
 | Verificare le credenziali | `python3 wab.py validate --config waba_config.json` |
 | Elencare i template | `python3 wab.py templates --config waba_config.json --account "NOME"` |
-| Limiti e quality rating | `python3 wab.py limits --config waba_config.json --account "NOME"` |
-| Creare un template | `python3 wab.py template-create --config ... --account "NOME" --definition def.json` |
+| Limiti, quality rating e stato MM Lite | `python3 wab.py limits --config waba_config.json --account "NOME"` |
+| Creare un template (con lint) | `python3 wab.py template-create --config ... --account "NOME" --definition def.json` |
+| Controllare composizione template | `python3 wab.py template-lint --definition def.json` (oppure `--account "NOME" --name nome_template`) |
+| Analizzare un testo vs policy Meta | `python3 wab.py check-text --text "..."` |
 | Eliminare un template | `python3 wab.py template-delete --config ... --account "NOME" --name nome_template` |
+
+Dalla v1.4.0, in fase di **creazione template** il motore esegue un lint di
+composizione (placeholder, bottoni, limiti, "Leggi tutto" al 3o rigo) e si ferma
+se rileva violazioni bloccanti (superabile con `--force`). Aiuta sempre l'utente
+a riscrivere il testo per renderlo conforme prima di inviarlo a Meta.
 
 Per **creare o modificare** template (struttura del file di definizione,
 categorie, intestazioni media, bottoni, limiti alla modifica imposti da Meta)
@@ -399,14 +406,33 @@ Registra che l'utente ne è consapevole, poi procedi.
 ### Step 9 — Riepilogo, conferma ed esecuzione dell'invio
 
 Mostra un **riepilogo pre-invio**: account, template e lingua, n. contatti da
-inviare, modalità (unico / blocchi), intervallo, URL media se presente.
-**Attendi un "sì" esplicito.** Solo allora:
+inviare, modalità (unico / blocchi), intervallo, URL media se presente, e la
+**modalità di invio** (MM Lite o Cloud API). **Attendi un "sì" esplicito.**
+Solo allora, passando `--yes` (il motore senza `--yes` si ferma e richiede la
+conferma, coerente con la regola "nessun invio senza conferma"):
 
 ```
 python3 wab.py send --config waba_config.json --account "NOME" \
   --file <file.xlsx> --mapping mapping.json --template nome_template \
-  --lang it --interval 1.5
+  --lang it --interval 1.5 --yes
 ```
+
+**Modalità di invio (MM Lite vs Cloud API), dalla v1.5.0.** Per impostazione
+predefinita (`--mode auto`) i template **MARKETING** vengono inviati via
+**Marketing Messages MM Lite** se il WABA è idoneo
+(`marketing_messages_lite_api_status` = ELIGIBLE/ONBOARDED), con **fallback
+automatico** a Cloud API se non idoneo; UTILITY e AUTHENTICATION restano sempre
+su Cloud API. Forza il canale con `--mode mmlite` o `--mode cloud`. Comunica
+**sempre all'utente la modalità** che verrà usata (è nel riepilogo del motore) e,
+se per usare MM Lite serve un'abilitazione mancante, **avvisalo prima**
+dell'invio così è consapevole; se l'utente vuole comunque procedere via Cloud API,
+segui le sue indicazioni. La modalità effettiva è registrata nella colonna di log
+`modalita_invio`.
+
+**Controllo testo prima dell'invio.** Il motore analizza il testo del template
+vs le policy Meta (anti-spam, categorie vietate). Se rileva contenuti vietati si
+ferma (superabile con `--force` mettendo l'utente al corrente dei rischi). Se
+rileva problemi non bloccanti, segnalali e proponi alternative migliori.
 
 Il motore invia un messaggio alla volta, con **intervallo di 1,5 s** (minimo 1 s),
 e scrive **riga per riga** l'esito nelle colonne di log. È **ripartibile**: i
@@ -428,11 +454,14 @@ Se al passo 5 l'utente ha scelto i blocchi:
    > Ivan Lao WhatsApp Broadcaster — invio blocco giornaliero. Cartella
    > progetto: `<PERCORSO>`. Account WABA: `<NOME>`. Invia il prossimo blocco
    > di `<N>` messaggi del template `<TEMPLATE>` dalla lista `<FILE.xlsx>`,
-   > eseguendo `wab.py send` con `--limit <N>`. Aggiorna il log nell'Excel e
-   > riferisci quanti inviati e quanti rimasti. Quando la lista è completa,
+   > eseguendo `wab.py send` con `--limit <N> --yes`. Aggiorna il log nell'Excel
+   > e riferisci quanti inviati e quanti rimasti. Quando la lista è completa,
    > avvisa che il task può essere disattivato.
 
-3. Ogni esecuzione lancia `wab.py send ... --limit <N>`: il motore invia solo i
+   Nota: nel task programmato (non interattivo) serve `--yes`, già approvato a
+   monte quando hai concordato la campagna a blocchi.
+
+3. Ogni esecuzione lancia `wab.py send ... --limit <N> --yes`: il motore invia solo i
    contatti non ancora `OK`, quindi i blocchi si concatenano da soli giorno
    dopo giorno fino a fine lista.
 4. Quando i contatti rimasti sono 0, ricorda all'utente di disattivare il task.

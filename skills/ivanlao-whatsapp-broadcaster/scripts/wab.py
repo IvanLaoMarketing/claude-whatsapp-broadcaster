@@ -4,17 +4,22 @@
 wab.py - Ivan Lao WhatsApp Broadcaster
 ======================================
 Motore operativo per la gestione degli account WhatsApp Business (WABA) e
-l'invio massivo di messaggi template tramite WhatsApp Business Cloud API
-(Meta Graph API).
+l'invio massivo di messaggi template tramite WhatsApp Business Platform di Meta.
+Supporta DUE canali di invio, con scelta automatica e trasparente:
+  - Cloud API standard         (endpoint /messages)
+  - Marketing Messages (MM Lite, endpoint /marketing_messages) per i template
+    MARKETING, quando il WABA e' idoneo.
 
     by Ivan Lao Marketing Automation - laoivan.com
 
 Sottocomandi:
   validate          Verifica le credenziali di ogni account in waba_config.json
   templates         Elenca i template di un account (con i placeholder)
-  template-create   Crea un template da un file JSON di definizione
+  template-create   Crea un template da un file JSON (con lint di composizione)
   template-delete   Elimina un template per nome
-  limits            Mostra il limite di messaggi giornaliero e la quality rating
+  template-lint     Controlla la composizione di un template vs regole Meta
+  check-text        Analizza un testo vs policy Meta (anti-spam, categorie vietate)
+  limits            Mostra il limite giornaliero, quality rating e stato MM Lite
   prepare           Ispeziona un file Excel e aggiunge le colonne di log
   phones            Normalizza i numeri in E.164 e segnala quelli dubbi
   send              Invia un template a una lista Excel (invio unico o a blocchi)
@@ -31,11 +36,18 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+try:
+    import policy  # modulo locale: controlli conformita' testi e template
+except Exception:
+    policy = None
+
+VERSION = "1.5.0"
 BRAND = "Ivan Lao WhatsApp Broadcaster"
 BRAND_LINE = "Ivan Lao WhatsApp Broadcaster  -  Ivan Lao Marketing Automation  -  laoivan.com"
 GRAPH_BASE = "https://graph.facebook.com"
 GRAPH_DEFAULT_VERSION = "v22.0"
-LOG_COLUMNS = ["stato_invio", "message_id", "timestamp_invio", "errore"]
+# 'modalita_invio' registra se la riga e' partita via MM Lite o Cloud API.
+LOG_COLUMNS = ["stato_invio", "message_id", "timestamp_invio", "errore", "modalita_invio"]
 PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}")
 
 # Tier -> limite giornaliero di conversazioni business-initiated (clienti unici / 24h)
@@ -196,6 +208,54 @@ def graph_error(data):
         parts.append("- " + str(sub))
     return " ".join(parts)
 
+# ------------------------------------------------------- MM Lite routing
+
+def mm_lite_status(account):
+    """Legge lo stato MM Lite del WABA dall'API (campo
+    marketing_messages_lite_api_status). Risultato in cache sull'account.
+    Ritorna una stringa: ELIGIBLE / NOT_ELIGIBLE / ONBOARDED / ... / UNKNOWN."""
+    if "_mm_lite_status" in account:
+        return account["_mm_lite_status"]
+    status, data = graph_request("GET", account, str(account["waba_id"]),
+        params={"fields": "marketing_messages_lite_api_status"})
+    val = "UNKNOWN"
+    if status == 200 and isinstance(data, dict):
+        val = cell_str(data.get("marketing_messages_lite_api_status")) or "UNKNOWN"
+    account["_mm_lite_status"] = val
+    return val
+
+def mm_lite_eligible(account):
+    """True se il WABA risulta idoneo/onboarded a MM Lite."""
+    return mm_lite_status(account).upper() in ("ELIGIBLE", "ONBOARDED", "ENABLED", "ACTIVE")
+
+def choose_endpoint(account, category, mode):
+    """Decide il canale di invio.
+    mode: 'auto' (default) | 'mmlite' | 'cloud'.
+    Ritorna (path, modalita_label, nota_per_utente).
+      path = 'marketing_messages' oppure 'messages'.
+    Regola: MM Lite vale SOLO per i template MARKETING; UTILITY/AUTHENTICATION
+    restano sempre su Cloud API."""
+    cat = cell_str(category).upper()
+    pnid = str(account["phone_number_id"])
+    if mode == "cloud":
+        return pnid + "/messages", "CLOUD_API", "modalita forzata: Cloud API standard."
+    if cat != "MARKETING":
+        return pnid + "/messages", "CLOUD_API", ("categoria " + (cat or "?")
+            + ": MM Lite non applicabile, uso Cloud API.")
+    eligible = mm_lite_eligible(account)
+    if mode == "mmlite":
+        if eligible:
+            return pnid + "/marketing_messages", "MM_LITE", "modalita forzata: MM Lite."
+        return (pnid + "/marketing_messages", "MM_LITE",
+                "ATTENZIONE: MM Lite forzato ma il WABA risulta '"
+                + mm_lite_status(account) + "'. L'invio potrebbe fallire.")
+    # auto
+    if eligible:
+        return pnid + "/marketing_messages", "MM_LITE", "MM Lite idoneo: priorita' a MM Lite."
+    return (pnid + "/messages", "CLOUD_API",
+            "MM Lite non idoneo (stato '" + mm_lite_status(account)
+            + "'): fallback automatico a Cloud API.")
+
 # --------------------------------------------------------------- config
 
 def load_config(path):
@@ -268,10 +328,13 @@ def parse_template(tpl):
         elif ctype == "FOOTER":
             out["footer_text"] = c.get("text", "") or ""
         elif ctype == "BUTTONS":
-            for b in c.get("buttons", []):
+            for bi, b in enumerate(c.get("buttons", [])):
+                burl = b.get("url", "") or ""
                 out["buttons"].append({"type": cell_str(b.get("type")).upper(),
                                        "text": b.get("text", ""),
-                                       "url": b.get("url", "")})
+                                       "url": burl,
+                                       "index": bi,
+                                       "url_placeholders": PLACEHOLDER_RE.findall(burl)})
     allph = list(out["body_placeholders"])
     if out["header"]:
         allph += out["header"]["placeholders"]
@@ -408,6 +471,16 @@ def cmd_template_create(args):
     except json.JSONDecodeError as e:
         die("definizione template non valida (JSON): " + str(e))
     banner()
+    # Lint di composizione prima di inviare a Meta per approvazione.
+    if policy is not None:
+        rep = policy.lint_template(defn)
+        if rep["level"] != "ok":
+            print(policy.format_report(rep, "Lint composizione template"))
+            print()
+        if rep["level"] == "block" and not getattr(args, "force", False):
+            die("il template viola regole di composizione Meta (vedi sopra): "
+                "verrebbe rifiutato. Correggi, oppure rilancia con --force per "
+                "inviarlo comunque a Meta.")
     status, data = graph_request("POST", account,
         str(account["waba_id"]) + "/message_templates", payload=defn)
     if status == 200:
@@ -468,6 +541,12 @@ def cmd_limits(args):
     thr = data.get("throughput")
     if isinstance(thr, dict):
         print("  Throughput      : " + cell_str(thr.get("level")))
+    mm = mm_lite_status(account)
+    mm_hint = {"ELIGIBLE": "(idoneo: i template MARKETING possono usare MM Lite)",
+               "ONBOARDED": "(attivo: MM Lite operativo)",
+               "NOT_ELIGIBLE": "(non idoneo: si usa Cloud API)",
+               "UNKNOWN": "(non determinabile con questo token)"}.get(mm.upper(), "")
+    print("  MM Lite (WABA)  : " + mm + "  " + mm_hint)
 
     limit_value, limit_source = None, ""
     for field in ("whatsapp_business_manager_messaging_limit", "messaging_limit_tier"):
@@ -604,8 +683,12 @@ def resolve_source(spec, row_values, header_index, name_cols):
         return text
     return cell_str(val)
 
-def build_components(tpl, mapping, row_values, header_index, name_cols):
-    """Ritorna (components, errore_o_None)."""
+def build_components(tpl, mapping, row_values, header_index, name_cols,
+                     auto_button_value=""):
+    """Ritorna (components, errore_o_None).
+    auto_button_value: valore (di norma il numero destinatario) usato per
+    auto-completare i bottoni URL dinamici non mappati esplicitamente,
+    cosi' da evitare l'errore Meta 131008 'Button at index N requires a parameter'."""
     components = []
     hdr = tpl.get("header")
     if hdr:
@@ -653,19 +736,41 @@ def build_components(tpl, mapping, row_values, header_index, name_cols):
                 obj["parameter_name"] = ph
             params.append(obj)
         components.append({"type": "body", "parameters": params})
+    # Bottoni URL dinamici (con {{n}} nell'URL): vanno passati come component
+    # 'button'. Si parte dalla mappatura esplicita; i bottoni dinamici del
+    # template non coperti dal mapping vengono auto-completati con
+    # auto_button_value (di norma il numero destinatario) per evitare il 131008.
+    explicit = {}
     for b in mapping.get("button_url_params") or []:
+        idx = int(b.get("index", 0))
         val = resolve_source(b, row_values, header_index, name_cols)
+        explicit[idx] = val
         components.append({"type": "button", "sub_type": "url",
-                           "index": str(b.get("index", 0)),
+                           "index": str(idx),
                            "parameters": [{"type": "text", "text": val}]})
+    for btn in tpl.get("buttons", []):
+        if btn.get("type") != "URL" or not btn.get("url_placeholders"):
+            continue
+        idx = int(btn.get("index", 0))
+        if idx in explicit:
+            continue
+        if not auto_button_value:
+            return None, ("il bottone URL #" + str(idx) + " del template ha una "
+                          "variabile ({{...}}) non mappata: aggiungi 'button_url_params' "
+                          "nel mapping oppure abilita l'auto-completamento.")
+        components.append({"type": "button", "sub_type": "url",
+                           "index": str(idx),
+                           "parameters": [{"type": "text", "text": auto_button_value}]})
     return components, None
 
-def write_log(ws, row, col, stato, mid, errore):
+def write_log(ws, row, col, stato, mid, errore, modalita=""):
     ws.cell(row=row, column=col["stato_invio"] + 1, value=stato)
     ws.cell(row=row, column=col["message_id"] + 1, value=mid)
     ws.cell(row=row, column=col["timestamp_invio"] + 1,
             value=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     ws.cell(row=row, column=col["errore"] + 1, value=errore)
+    if "modalita_invio" in col:
+        ws.cell(row=row, column=col["modalita_invio"] + 1, value=modalita)
 
 def cmd_send(args):
     banner()
@@ -684,6 +789,24 @@ def cmd_send(args):
     if tpl["status"] != "APPROVED":
         die("il template '" + tpl["name"] + "' non e' APPROVED (stato: "
             + tpl["status"] + "). WhatsApp consente l'invio solo di template approvati.")
+
+    # --- conformita' del testo (policy Meta) ---
+    force = getattr(args, "force", False)
+    if policy is not None:
+        txt = " ".join([(tpl.get("header") or {}).get("text", "") if tpl.get("header") else "",
+                        tpl.get("body_text", ""), tpl.get("footer_text", "")]).strip()
+        rep = policy.analyze_text(txt)
+        if rep["level"] != "ok":
+            print(policy.format_report(rep, "Conformita' testo template"))
+            print()
+        if rep["level"] == "block" and not force:
+            die("il testo del template contiene contenuti potenzialmente vietati "
+                "dalle policy Meta (vedi sopra). Correggi il template, oppure - se "
+                "sei consapevole del rischio di blocco del numero - rilancia con --force.")
+
+    # --- scelta modalita' di invio (MM Lite vs Cloud API) ---
+    mode = getattr(args, "mode", "auto")
+    send_path, modalita, nota_mod = choose_endpoint(account, tpl["category"], mode)
 
     wb, ws = open_sheet(path, args.sheet)
     headers, added = ensure_log_columns(ws)
@@ -736,6 +859,8 @@ def cmd_send(args):
          + str(max(0, len(pending) - len(batch))))
     info("Intervallo : " + str(interval) + "s   |   Deduplica numeri: "
          + ("attiva" if dedup else "DISATTIVATA"))
+    info("Modalita invio : " + modalita + "  (" + nota_mod + ")")
+    info("Stato MM Lite WABA: " + mm_lite_status(account))
     print()
 
     if args.dry_run:
@@ -755,7 +880,8 @@ def cmd_send(args):
                 print("  riga " + str(r) + ": duplicato (" + res["e164"]
                       + ") - verra' saltato")
                 continue
-            _, err = build_components(tpl, mapping, row_values, header_index, name_cols)
+            _, err = build_components(tpl, mapping, row_values, header_index,
+                                      name_cols, auto_button_value=res["digits"])
             if err:
                 problems += 1
                 print("  riga " + str(r) + ": " + err)
@@ -775,6 +901,22 @@ def cmd_send(args):
         info("Nessun contatto da inviare. Lista gia' completata.")
         return
 
+    # --- gate di conferma esplicita (regola vincolante: nessun invio senza ok) ---
+    if not getattr(args, "yes", False):
+        prompt = ("\n  Stai per inviare " + str(len(batch)) + " messaggi reali in modalita "
+                  + modalita + ".\n  Ricorda: invia solo a contatti con consenso opt-in "
+                  "(GDPR / policy WhatsApp).\n  Scrivi 'INVIA' per confermare: ")
+        if sys.stdin and sys.stdin.isatty():
+            try:
+                ans = input(prompt)
+            except EOFError:
+                ans = ""
+            if cell_str(ans).upper() != "INVIA":
+                die("invio annullato dall'utente (nessuna conferma).")
+        else:
+            die("conferma richiesta: rilancia con --yes dopo aver approvato il "
+                "riepilogo pre-invio. Nessun messaggio e' stato inviato.")
+
     sent = failed = skipped = duplicates = 0
     for i, (r, row_values) in enumerate(batch, 1):
         tag = "  [" + str(i) + "/" + str(len(batch)) + "] riga " + str(r) + ": "
@@ -788,14 +930,15 @@ def cmd_send(args):
         if dedup and res["digits"] in processed_digits:
             write_log(ws, r, col, "DUPLICATO", "",
                       "numero duplicato (" + res["e164"]
-                      + ") gia' presente nella lista")
+                      + ") gia' presente nella lista", modalita)
             save_wb(wb, path)
             duplicates += 1
             print(tag + "SALTATA (duplicato di " + res["e164"] + ")")
             continue
-        comps, err = build_components(tpl, mapping, row_values, header_index, name_cols)
+        comps, err = build_components(tpl, mapping, row_values, header_index,
+                                      name_cols, auto_button_value=res["digits"])
         if err:
-            write_log(ws, r, col, "ERRORE", "", err)
+            write_log(ws, r, col, "ERRORE", "", err, modalita)
             save_wb(wb, path)
             skipped += 1
             print(tag + "SALTATA (" + err + ")")
@@ -805,18 +948,19 @@ def cmd_send(args):
         payload = {"messaging_product": "whatsapp", "to": res["digits"],
                    "type": "template",
                    "template": {"name": tpl["name"], "language": {"code": lang}}}
+        if modalita == "MM_LITE":
+            payload["recipient_type"] = "individual"
         if comps:
             payload["template"]["components"] = comps
-        status, data = graph_request("POST", account,
-            str(account["phone_number_id"]) + "/messages", payload=payload)
+        status, data = graph_request("POST", account, send_path, payload=payload)
         if status == 200 and data.get("messages"):
             mid = cell_str(data["messages"][0].get("id"))
-            write_log(ws, r, col, "OK", mid, "")
+            write_log(ws, r, col, "OK", mid, "", modalita)
             sent += 1
-            print(tag + "INVIATO -> " + res["e164"])
+            print(tag + "INVIATO (" + modalita + ") -> " + res["e164"])
         else:
             emsg = graph_error(data)
-            write_log(ws, r, col, "ERRORE", "", emsg)
+            write_log(ws, r, col, "ERRORE", "", emsg, modalita)
             failed += 1
             print(tag + "ERRORE -> " + res["e164"] + ": " + emsg)
         save_wb(wb, path)
@@ -834,6 +978,52 @@ def cmd_send(args):
     else:
         info("Lista completata. Se hai un task programmato attivo, puoi disattivarlo.")
 
+
+# ------------------------------------------------------- compliance cmds
+
+def cmd_check_text(args):
+    banner()
+    if policy is None:
+        die("modulo policy.py non disponibile accanto a wab.py.")
+    text = args.text
+    if not text and args.file:
+        p = Path(args.file)
+        if not p.exists():
+            die("file non trovato: " + str(p))
+        text = p.read_text(encoding="utf-8")
+    if not text:
+        die("fornisci --text \"...\" oppure --file <percorso>.")
+    rep = policy.analyze_text(text)
+    print(policy.format_report(rep, "Conformita' testo (policy Meta)"))
+    if args.json:
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+    sys.exit(0 if rep["level"] != "block" else 3)
+
+def cmd_template_lint(args):
+    banner()
+    if policy is None:
+        die("modulo policy.py non disponibile accanto a wab.py.")
+    if args.definition:
+        p = Path(args.definition)
+        if not p.exists():
+            die("file di definizione non trovato: " + str(p))
+        try:
+            tpl = json.loads(p.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            die("definizione non valida (JSON): " + str(e))
+    else:
+        accounts = load_config(args.config)
+        account = pick_account(accounts, args.account)
+        matches = [parse_template(t) for t in fetch_templates(account, args.name)
+                   if t.get("name") == args.name]
+        if not matches:
+            die("template '" + str(args.name) + "' non trovato.")
+        tpl = matches[0]
+    rep = policy.lint_template(tpl)
+    print(policy.format_report(rep, "Lint composizione template"))
+    if args.json:
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+    sys.exit(0 if rep["level"] != "block" else 3)
 
 # --------------------------------------------------------------- parser
 
@@ -864,7 +1054,26 @@ def build_parser():
     tc = sub.add_parser("template-create", help="crea un template da un file JSON")
     cfg(tc)
     tc.add_argument("--definition", required=True, help="file JSON di definizione")
+    tc.add_argument("--force", action="store_true",
+                    help="invia a Meta anche se il lint segnala blocchi")
     tc.set_defaults(func=cmd_template_create)
+
+    tl = sub.add_parser("template-lint",
+                        help="controlla la composizione di un template vs regole Meta")
+    cfg(tl)
+    tl.add_argument("--definition", default=None,
+                    help="file JSON di definizione da controllare")
+    tl.add_argument("--name", default=None,
+                    help="oppure nome di un template gia' esistente sull'account")
+    tl.add_argument("--json", action="store_true")
+    tl.set_defaults(func=cmd_template_lint)
+
+    ck = sub.add_parser("check-text",
+                        help="analizza un testo vs policy Meta (anti-spam, vietati)")
+    ck.add_argument("--text", default=None, help="testo da analizzare")
+    ck.add_argument("--file", default=None, help="oppure file di testo")
+    ck.add_argument("--json", action="store_true")
+    ck.set_defaults(func=cmd_check_text)
 
     td = sub.add_parser("template-delete", help="elimina un template per nome")
     cfg(td)
@@ -898,6 +1107,13 @@ def build_parser():
     s.add_argument("--limit", type=int, default=0, help="quanti inviarne ora (0 = tutti)")
     s.add_argument("--interval", type=float, default=1.5, help="secondi tra un invio e l'altro")
     s.add_argument("--dry-run", action="store_true", help="valida senza inviare")
+    s.add_argument("--mode", choices=["auto", "mmlite", "cloud"], default="auto",
+                   help="canale di invio: auto (default, MM Lite se idoneo per i "
+                        "template MARKETING), mmlite (forza MM Lite), cloud (forza Cloud API)")
+    s.add_argument("--yes", action="store_true",
+                   help="conferma l'invio senza prompt (usare dopo il riepilogo approvato)")
+    s.add_argument("--force", action="store_true",
+                   help="invia anche se il controllo policy del testo segnala blocchi")
     s.add_argument("--retry-errors", action="store_true",
                    help="ritenta anche i contatti in stato ERRORE")
     s.add_argument("--allow-duplicates", action="store_true",

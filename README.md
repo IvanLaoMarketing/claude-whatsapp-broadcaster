@@ -2,9 +2,13 @@
 
 **Suite di Ivan Lao Marketing Automation** per gestire account WhatsApp Business
 (WABA) e inviare campagne massive di messaggi template tramite la **WhatsApp
-Business Cloud API** ufficiale di Meta, a partire da un file Excel.
+Business Platform** di Meta, a partire da un file Excel. Dalla **v1.5.0** supporta
+due canali di invio: **Cloud API standard** e **Marketing Messages (MM Lite)**,
+con scelta automatica e trasparente.
 
 > Ivan Lao Marketing Automation — laoivan.com — info@laoivan.com
+
+Versione corrente: **1.5.0** — vedi `CHANGELOG.md`.
 
 ## Cosa contiene il plugin
 
@@ -20,8 +24,16 @@ altre due forniscono il riferimento tecnico per gli scenari avanzati.
 ## Cosa fa la skill principale
 
 - Gestione di **più account WABA** da un unico file di configurazione.
-- Lettura, creazione ed eliminazione dei **template**.
-- Controllo dei **limiti di invio giornalieri** e della **quality rating**.
+- Lettura, creazione ed eliminazione dei **template**, con **lint di composizione**
+  (placeholder, bottoni, limiti caratteri, euristica "Leggi tutto" al 3o rigo).
+- **Doppio canale di invio**: Cloud API standard e Marketing Messages (MM Lite),
+  con scelta automatica per categoria template, idoneità MM Lite letta via API e
+  fallback automatico; modalità sempre comunicata e tracciata nel log.
+- **Controllo conformità del testo** vs policy Meta (anti-spam, categorie vietate,
+  MLM) prima dell'invio, con suggerimenti di riscrittura.
+- **Gate di conferma** esplicito prima dell'invio (`--yes`).
+- Controllo dei **limiti di invio giornalieri**, della **quality rating** e dello
+  **stato MM Lite** del WABA.
 - **Invio massivo** di template da Excel, con intervallo di sicurezza tra i
   messaggi (1,5 s) e **log di invio** scritto riga per riga nel file.
 - **Invio a blocchi** programmato giorno per giorno tramite task Cowork, per le
