@@ -8,6 +8,8 @@ con scelta automatica e trasparente.
 
 > Ivan Lao Marketing Automation — laoivan.com — info@laoivan.com
 
+**Pagina del progetto:** [laoivan.com/claude-whatsapp-broadcaster](https://laoivan.com/claude-whatsapp-broadcaster)
+
 Versione corrente: **1.5.0** — vedi `CHANGELOG.md`.
 
 ## Cosa contiene il plugin
